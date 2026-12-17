@@ -7,6 +7,7 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM "order" o JOIN product p ON p.restaurant_id = o.restaurant_id
         WHERE o.order_id = NEW.order_id AND p.product_id = NEW.product_id
+        FOR SHARE OF o, p
     ) THEN
         RAISE EXCEPTION 'Блюдо должно принадлежать ресторану заказа' USING ERRCODE = '23514';
     END IF;
@@ -15,6 +16,27 @@ END;
 $$;
 CREATE TRIGGER order_structure_check BEFORE INSERT OR UPDATE ON order_structure
 FOR EACH ROW EXECUTE FUNCTION check_order_structure();
+
+CREATE FUNCTION check_order_has_products() RETURNS trigger
+LANGUAGE plpgsql SET search_path TO galanov_food, exts AS $$
+DECLARE affected_order uuid;
+BEGIN
+    IF TG_TABLE_NAME = 'order' THEN
+        affected_order := NEW.order_id;
+    ELSE
+        affected_order := OLD.order_id;
+    END IF;
+    PERFORM 1 FROM "order" WHERE order_id = affected_order FOR UPDATE;
+    IF FOUND AND NOT EXISTS (SELECT 1 FROM order_structure WHERE order_id = affected_order) THEN
+        RAISE EXCEPTION 'В заказе должна быть хотя бы одна позиция' USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE CONSTRAINT TRIGGER order_products_check AFTER INSERT ON "order"
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_order_has_products();
+CREATE CONSTRAINT TRIGGER order_products_remove_check AFTER DELETE OR UPDATE OF order_id ON order_structure
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_order_has_products();
 
 CREATE FUNCTION check_review() RETURNS trigger
 LANGUAGE plpgsql SET search_path TO galanov_food, exts AS $$
@@ -27,8 +49,9 @@ BEGIN
               WHEN 'ресторан' THEN NEW.entity_id = o.restaurant_id
               WHEN 'блюдо' THEN EXISTS (
                   SELECT 1 FROM order_structure s
-                  WHERE s.order_id = o.order_id AND s.product_id = NEW.entity_id)
+                  WHERE s.order_id = o.order_id AND s.product_id = NEW.entity_id FOR KEY SHARE)
           END
+        FOR SHARE OF o
     ) THEN
         RAISE EXCEPTION 'Отзыв допустим только на объект собственного заказа' USING ERRCODE = '23514';
     END IF;
@@ -52,6 +75,14 @@ $$;
 CREATE TRIGGER payment_check BEFORE INSERT OR UPDATE ON payment
 FOR EACH ROW EXECUTE FUNCTION check_payment();
 
+CREATE FUNCTION get_order_pay_status(p_order_id uuid) RETURNS order_pay_status
+LANGUAGE sql SET search_path TO galanov_food, exts AS $$
+    SELECT CASE WHEN bool_or(status = 'успех') THEN 'оплачен'::order_pay_status
+                WHEN count(*) = 0 OR bool_or(status = 'в_обработке') THEN 'ожидает'::order_pay_status
+                ELSE 'ошибка'::order_pay_status END
+    FROM payment WHERE order_id = p_order_id;
+$$;
+
 CREATE FUNCTION update_pay_status() RETURNS trigger
 LANGUAGE plpgsql SET search_path TO galanov_food, exts AS $$
 DECLARE affected uuid[] := ARRAY[]::uuid[];
@@ -61,18 +92,27 @@ BEGIN
     IF TG_OP <> 'DELETE' THEN affected := array_append(affected, NEW.order_id); END IF;
     FOR id IN SELECT DISTINCT unnest(affected) ORDER BY 1 LOOP
         PERFORM 1 FROM "order" WHERE order_id = id FOR UPDATE;
-        UPDATE "order" SET pay_status = (
-            SELECT CASE WHEN bool_or(status = 'успех') THEN 'оплачен'::order_pay_status
-                        WHEN count(*) = 0 OR bool_or(status = 'в_обработке') THEN 'ожидает'::order_pay_status
-                        ELSE 'ошибка'::order_pay_status END
-            FROM payment WHERE order_id = id
-        ) WHERE order_id = id;
+        UPDATE "order" SET pay_status = get_order_pay_status(id) WHERE order_id = id;
     END LOOP;
     RETURN NULL;
 END;
 $$;
 CREATE TRIGGER payment_status_change AFTER INSERT OR UPDATE OR DELETE ON payment
 FOR EACH ROW EXECUTE FUNCTION update_pay_status();
+
+CREATE FUNCTION check_order_pay_status() RETURNS trigger
+LANGUAGE plpgsql SET search_path TO galanov_food, exts AS $$
+DECLARE actual order_pay_status;
+BEGIN
+    SELECT pay_status INTO actual FROM "order" WHERE order_id = NEW.order_id;
+    IF FOUND AND actual <> get_order_pay_status(NEW.order_id) THEN
+        RAISE EXCEPTION 'Статус оплаты заказа должен соответствовать попыткам оплаты' USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE CONSTRAINT TRIGGER order_pay_status_check AFTER INSERT OR UPDATE OF pay_status ON "order"
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_order_pay_status();
 
 CREATE FUNCTION protect_order_links() RETURNS trigger
 LANGUAGE plpgsql SET search_path TO galanov_food, exts AS $$
@@ -157,8 +197,9 @@ BEGIN
         RAISE EXCEPTION 'Категория % не найдена', p_product_category_id USING ERRCODE = '23503';
     END IF;
     IF p_price < 0 THEN RAISE EXCEPTION 'Цена должна быть неотрицательной' USING ERRCODE = '23514'; END IF;
+    IF p_rating NOT BETWEEN 0 AND 5 THEN RAISE EXCEPTION 'Рейтинг должен быть от 0 до 5' USING ERRCODE = '23514'; END IF;
     INSERT INTO product(restaurant_id, product_category_id, product_name, price, rating, status, description, photo_url)
-    VALUES (p_restaurant_id, p_product_category_id, p_name, p_price, p_rating, p_status, p_description, p_photo_url);
+    VALUES (p_restaurant_id, p_product_category_id, p_name, p_price, NULL, p_status, p_description, p_photo_url);
 END;
 $$;
 

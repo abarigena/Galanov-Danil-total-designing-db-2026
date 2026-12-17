@@ -158,8 +158,10 @@ $$;
 CREATE PROCEDURE erase_test_data()
 LANGUAGE plpgsql SET search_path TO galanov_food, exts AS $$
 BEGIN
+    SET CONSTRAINTS order_products_check, order_products_remove_check, order_pay_status_check IMMEDIATE;
     TRUNCATE TABLE review, payment, order_structure, courier_pay, "order", product,
                    restaurant, client_address, address, client, courier, product_category;
+    SET CONSTRAINTS order_products_check, order_products_remove_check, order_pay_status_check DEFERRED;
 END;
 $$;
 COMMIT;
