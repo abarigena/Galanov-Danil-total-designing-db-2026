@@ -4,15 +4,17 @@ SET LOCAL search_path TO galanov_food, exts;
 CREATE PROCEDURE insert_test_data(value int)
 LANGUAGE plpgsql SET search_path TO galanov_food, exts AS $$
 DECLARE
-    i int; j int; k int; n int; idx int;
-    new_id uuid; cid uuid; rid uuid; oid uuid; pid uuid; aid uuid; courier_id_value uuid;
+    i int; j int; k int; n int; idx int; restaurant_idx int;
+    new_id uuid; cid uuid; rid uuid; oid uuid; aid uuid; courier_id_value uuid;
     categories uuid[] := ARRAY[]::uuid[];
     couriers uuid[] := ARRAY[]::uuid[];
     restaurants uuid[] := ARRAY[]::uuid[];
     clients uuid[] := ARRAY[]::uuid[];
     customer_addresses uuid[];
-    product_ids uuid[]; selected_products uuid[]; quantities numeric[];
-    prices numeric[]; order_sum numeric; fee numeric;
+    product_ids uuid[] := ARRAY[]::uuid[];
+    prices numeric[] := ARRAY[]::numeric[];
+    selected_products uuid[]; quantities numeric[];
+    product_price numeric; order_sum numeric; fee numeric;
     created_at timestamp; delivered_at timestamp;
     ord_status order_status; cour_status courier_status; review_type review_entity_type;
     target_id uuid; token text;
@@ -47,7 +49,7 @@ BEGIN
         END LOOP;
         clients := array_append(clients, cid);
 
-        INSERT INTO address(street, house_number) VALUES ('Ресторанная ' || left(token, 10), '1')
+        INSERT INTO address(street, house_number) VALUES ('Ресторанная ' || token, '1')
         RETURNING address_id INTO aid;
         INSERT INTO restaurant(restaurant_name, address_id, description, work_start, work_end, company_details, status)
         VALUES ('Ресторан ' || left(token, 10), aid, 'Кухня и доставка', '09:00', '23:00',
@@ -57,7 +59,7 @@ BEGIN
 
         FOR j IN 1..4 LOOP
             INSERT INTO address(street, house_number, apartment_office)
-            VALUES ('Улица ' || left(token, 10), j::text, CASE WHEN j <> 1 THEN (10 + j)::text END)
+            VALUES ('Улица ' || token, j::text, CASE WHEN j <> 1 THEN (10 + j)::text END)
             RETURNING address_id INTO aid;
             INSERT INTO client_address VALUES (cid, aid);
         END LOOP;
@@ -70,23 +72,25 @@ BEGIN
             VALUES ('Блюдо ' || i || '-' || j, categories[1 + floor(random() * value)::int],
                     round((1000 + random() * 900)::numeric, 2), rid,
                     CASE WHEN random() < 0.5 THEN 'https://example.com/menu/' || exts.uuid_generate_v4() || '.jpg' END,
-                    (enum_range(NULL::product_status))[1 + floor(random() * 3)::int], 'Описание блюда');
+                    (enum_range(NULL::product_status))[1 + floor(random() * 3)::int], 'Описание блюда')
+            RETURNING product_id, price INTO new_id, product_price;
+            product_ids := array_append(product_ids, new_id);
+            prices := array_append(prices, product_price);
         END LOOP;
     END LOOP;
 
     FOR i IN 1..value LOOP
-        rid := restaurants[i];
         cid := clients[i];
         SELECT array_agg(address_id ORDER BY address_id) INTO customer_addresses FROM client_address WHERE client_id = cid;
-        SELECT array_agg(product_id ORDER BY product_id), array_agg(price ORDER BY product_id)
-        INTO product_ids, prices FROM product WHERE restaurant_id = rid;
         FOR j IN 1..5 LOOP
+            restaurant_idx := 1 + ((i + j - 2) % value);
+            rid := restaurants[restaurant_idx];
             n := 1 + floor(random() * 5)::int;
             selected_products := ARRAY[]::uuid[];
             quantities := ARRAY[]::numeric[];
             order_sum := 0;
             FOR k IN 1..n LOOP
-                idx := 1 + ((j + k - 2) % 5);
+                idx := (restaurant_idx - 1) * 5 + 1 + ((j + k - 2) % 5);
                 selected_products := array_append(selected_products, product_ids[idx]);
                 quantities := array_append(quantities, 1 + floor(random() * 3)::int);
                 order_sum := order_sum + prices[idx] * quantities[k];
@@ -114,7 +118,8 @@ BEGIN
             VALUES (oid, (enum_range(NULL::payment_type))[1 + floor(random() * 3)::int], order_sum + fee,
                     exts.uuid_generate_v4()::text, created_at, (enum_range(NULL::payment_status))[1]);
 
-            review_type := (enum_range(NULL::review_entity_type))[1 + floor(random() * 3)::int];
+            review_type := (enum_range(NULL::review_entity_type))[
+                CASE WHEN i = 1 AND j <= 3 THEN j ELSE 1 + floor(random() * 3)::int END];
             target_id := CASE review_type WHEN 'блюдо' THEN selected_products[1 + floor(random() * n)::int]
                          WHEN 'ресторан' THEN rid ELSE oid END;
             INSERT INTO review(client_id, review_timestamp, entity_id, entity_type, order_id, description, photo_url, rating)
