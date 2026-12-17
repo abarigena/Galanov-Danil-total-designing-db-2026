@@ -18,14 +18,17 @@ BEGIN
     ASSERT has_schema_privilege(current_user, 'exts', 'USAGE');
     ASSERT has_schema_privilege(current_user, 'information_schema', 'USAGE');
     ASSERT has_schema_privilege(current_user, 'pg_catalog', 'USAGE');
-    ASSERT NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'galanov_food'
-        AND NOT has_table_privilege(current_user, format('%I.%I', schemaname, tablename), 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE'));
+    ASSERT NOT EXISTS (SELECT 1 FROM pg_tables CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE']) AS p(privilege)
+        WHERE schemaname = 'galanov_food'
+          AND NOT has_table_privilege(current_user, format('%I.%I', schemaname, tablename), p.privilege));
     RAISE NOTICE 'A, B, G: schema, privileges, 12 tables, 8 enums, 16 FK OK';
 END;
 $$;
 
 CALL erase_test_data();
 CALL insert_test_data(10);
+SET CONSTRAINTS ALL IMMEDIATE;
+SET CONSTRAINTS ALL DEFERRED;
 SELECT 'client' AS tbl, count(*) FROM client UNION ALL SELECT 'courier', count(*) FROM courier
 UNION ALL SELECT 'product_category', count(*) FROM product_category UNION ALL SELECT 'restaurant', count(*) FROM restaurant
 UNION ALL SELECT 'address', count(*) FROM address UNION ALL SELECT 'product', count(*) FROM product
@@ -46,6 +49,8 @@ BEGIN
     ASSERT (SELECT count(*) FROM payment) = 50;
     ASSERT (SELECT count(*) FROM client_address) = 40;
     ASSERT (SELECT count(*) FROM courier_pay) = 60;
+    ASSERT (SELECT count(DISTINCT entity_type) FROM review) = 3;
+    ASSERT NOT EXISTS (SELECT 1 FROM restaurant r WHERE (SELECT count(DISTINCT client_id) FROM "order" o WHERE o.restaurant_id = r.restaurant_id) <> 5);
     ASSERT NOT EXISTS (SELECT 1 FROM client WHERE password !~ '^[0-9a-f]{32}$' OR login = '' OR phone_number = '');
     ASSERT EXISTS (SELECT 1 FROM courier WHERE status <> 'уволен');
     ASSERT NOT EXISTS (SELECT 1 FROM "order" WHERE total_amount < 1000 OR commission <> round(order_amount * .1, 2)
@@ -70,6 +75,10 @@ BEGIN
     ASSERT NOT EXISTS (SELECT 1 FROM courier_pay cp WHERE cp.amount IS DISTINCT FROM round(cp.coefficient_used * coalesce(
         (SELECT sum(o.commission) FROM "order" o WHERE o.courier_id = cp.courier_id AND o.status = 'доставлен'
              AND extract(year FROM o.order_timestamp) = cp.year AND extract(month FROM o.order_timestamp) = cp.month), 0), 2));
+    ASSERT NOT EXISTS (SELECT 1 FROM courier_pay cp WHERE cp.coefficient_used <> (
+        SELECT CASE WHEN count(*) > 500 THEN 0.5 WHEN count(*) > 250 THEN 0.3 WHEN count(*) > 150 THEN 0.2 ELSE 0.1 END
+        FROM "order" o WHERE o.courier_id = cp.courier_id AND o.status = 'доставлен'
+            AND date_trunc('month', o.order_timestamp) = make_date(cp.year, cp.month, 1) - interval '1 month'));
     ASSERT NOT EXISTS (SELECT 1 FROM "order" WHERE order_timestamp < current_date - 180 OR order_timestamp > localtimestamp);
     RAISE NOTICE 'C.1-C.8, D.1-D.14: distribution and generated data OK';
     FOR i IN 1..10 LOOP CALL insert_test_data(10); END LOOP;
@@ -80,6 +89,67 @@ BEGIN
     RAISE NOTICE 'C.9: 10 repeated calls, 550 orders and 660 payments to couriers OK';
 END;
 $$;
+SET CONSTRAINTS ALL IMMEDIATE;
+SET CONSTRAINTS ALL DEFERRED;
+
+DO $$
+DECLARE o "order"%ROWTYPE; other_address uuid; other_product uuid; other_client uuid;
+        attempt uuid; empty_order uuid;
+BEGIN
+    SELECT * INTO o FROM "order" LIMIT 1;
+    SELECT ca.address_id INTO other_address FROM client_address ca
+        WHERE ca.client_id <> o.client_id AND NOT EXISTS (SELECT 1 FROM client_address own
+            WHERE own.client_id = o.client_id AND own.address_id = ca.address_id) LIMIT 1;
+    SELECT product_id INTO other_product FROM product WHERE restaurant_id <> o.restaurant_id LIMIT 1;
+    SELECT client_id INTO other_client FROM client WHERE client_id <> o.client_id LIMIT 1;
+    BEGIN
+        UPDATE "order" SET address_id = other_address WHERE order_id = o.order_id;
+        RAISE EXCEPTION 'Expected invalid address error';
+    EXCEPTION WHEN foreign_key_violation THEN NULL; END;
+    BEGIN
+        INSERT INTO order_structure VALUES (o.order_id, other_product, 1);
+        RAISE EXCEPTION 'Expected wrong restaurant error';
+    EXCEPTION WHEN check_violation THEN NULL; END;
+    BEGIN
+        INSERT INTO review(client_id, entity_id, entity_type, order_id, description, rating)
+        VALUES(other_client, o.order_id, 'заказ', o.order_id, 'Проверка', 5);
+        RAISE EXCEPTION 'Expected wrong client error';
+    EXCEPTION WHEN check_violation THEN NULL; END;
+    BEGIN
+        INSERT INTO payment(order_id, payment_type, amount, transaction_reference, payment_timestamp, status)
+        VALUES(o.order_id, 'карта', o.total_amount + 1, exts.uuid_generate_v4()::text, localtimestamp, 'ошибка');
+        RAISE EXCEPTION 'Expected wrong payment amount error';
+    EXCEPTION WHEN check_violation THEN NULL; END;
+    BEGIN
+        INSERT INTO payment(order_id, payment_type, amount, transaction_reference, payment_timestamp, status)
+        VALUES(o.order_id, 'карта', o.total_amount, exts.uuid_generate_v4()::text, localtimestamp, 'успех');
+        RAISE EXCEPTION 'Expected duplicate successful payment error';
+    EXCEPTION WHEN unique_violation THEN NULL; END;
+    BEGIN
+        INSERT INTO "order"(courier_id, client_id, address_id, restaurant_id, order_amount, commission, total_amount, status, description)
+        VALUES(o.courier_id, o.client_id, o.address_id, o.restaurant_id, o.order_amount, o.commission, o.total_amount, 'создан', 'Проверка')
+        RETURNING order_id INTO empty_order;
+        SET CONSTRAINTS order_products_check IMMEDIATE;
+        RAISE EXCEPTION 'Expected empty order error';
+    EXCEPTION WHEN check_violation THEN NULL; END;
+    BEGIN
+        UPDATE "order" SET pay_status = 'ошибка' WHERE order_id = o.order_id;
+        SET CONSTRAINTS order_pay_status_check IMMEDIATE;
+        RAISE EXCEPTION 'Expected incorrect pay_status error';
+    EXCEPTION WHEN check_violation THEN NULL; END;
+
+    SELECT payment_id INTO attempt FROM payment WHERE order_id = o.order_id AND status = 'успех';
+    UPDATE payment SET status = 'ошибка' WHERE payment_id = attempt;
+    ASSERT (SELECT pay_status FROM "order" WHERE order_id = o.order_id) = 'ошибка';
+    UPDATE payment SET status = 'в_обработке' WHERE payment_id = attempt;
+    ASSERT (SELECT pay_status FROM "order" WHERE order_id = o.order_id) = 'ожидает';
+    UPDATE payment SET status = 'успех' WHERE payment_id = attempt;
+    ASSERT (SELECT pay_status FROM "order" WHERE order_id = o.order_id) = 'оплачен';
+    RAISE NOTICE 'D: invalid links, empty order, payments and status transitions OK';
+END;
+$$;
+SET CONSTRAINTS ALL IMMEDIATE;
+SET CONSTRAINTS ALL DEFERRED;
 
 DO $$
 DECLARE rid uuid; category uuid; pid uuid; count_before int; sample_order record;
@@ -91,6 +161,7 @@ BEGIN
     CALL add_product(rid, category, 'Тестовое блюдо', 250, 4.5, 'доступно', 'Описание');
     ASSERT (SELECT count(*) FROM product) = count_before + 1;
     SELECT product_id INTO pid FROM product WHERE product_name = 'Тестовое блюдо' AND restaurant_id = rid;
+    ASSERT (SELECT rating FROM product WHERE product_id = pid) IS NULL;
     BEGIN
         CALL add_product('00000000-0000-0000-0000-000000000000', category, 'Ошибка', 250, NULL, 'доступно', 'Описание');
         RAISE EXCEPTION 'Expected missing restaurant error';
@@ -102,6 +173,10 @@ BEGIN
     BEGIN
         CALL add_product(rid, category, 'Ошибка', -1, NULL, 'доступно', 'Описание');
         RAISE EXCEPTION 'Expected negative price error';
+    EXCEPTION WHEN check_violation THEN RAISE NOTICE 'E.2: %', SQLERRM; END;
+    BEGIN
+        CALL add_product(rid, category, 'Ошибка', 250, 6, 'доступно', 'Описание');
+        RAISE EXCEPTION 'Expected invalid rating error';
     EXCEPTION WHEN check_violation THEN RAISE NOTICE 'E.2: %', SQLERRM; END;
 
     FOR sample_order IN SELECT order_id, client_id FROM "order" WHERE restaurant_id = rid LIMIT 3 LOOP
@@ -118,10 +193,16 @@ BEGIN
     ASSERT (SELECT rating FROM product WHERE product_id = pid) = 4.5;
     UPDATE review SET rating = 3 WHERE review_id = review_ids[2];
     ASSERT (SELECT rating FROM product WHERE product_id = pid) = 4;
-    -- Move a review from a product to its own order and check the old aggregate.
+    DELETE FROM review r WHERE entity_type = 'ресторан' AND r.order_id = (SELECT order_id FROM review WHERE review_id = review_ids[2]);
+    UPDATE review SET entity_type = 'ресторан', entity_id = rid WHERE review_id = review_ids[2];
+    ASSERT (SELECT rating FROM product WHERE product_id = pid) = 5;
+    ASSERT (SELECT rating FROM restaurant WHERE restaurant_id = rid) =
+        (SELECT round(avg(rating), 2) FROM review WHERE entity_type = 'ресторан' AND entity_id = rid);
     DELETE FROM review r WHERE entity_type = 'заказ' AND r.order_id = (SELECT order_id FROM review WHERE review_id = review_ids[2]);
     UPDATE review SET entity_type = 'заказ', entity_id = order_id WHERE review_id = review_ids[2];
     ASSERT (SELECT rating FROM product WHERE product_id = pid) = 5;
+    ASSERT (SELECT rating FROM restaurant WHERE restaurant_id = rid) IS NOT DISTINCT FROM
+        (SELECT round(avg(rating), 2) FROM review WHERE entity_type = 'ресторан' AND entity_id = rid);
     DELETE FROM review WHERE review_id = ANY(review_ids);
     ASSERT (SELECT rating FROM product WHERE product_id = pid) IS NULL;
     RAISE NOTICE 'E.1-E.4: add_product and rating 4 -> 4.5 -> 4 -> 5 -> NULL OK';
@@ -133,6 +214,33 @@ BEGIN
     ASSERT (SELECT count(*) FROM get_statistic()) = (SELECT count(*) FROM restaurant);
     ASSERT NOT EXISTS (SELECT 1 FROM get_statistic() WHERE total_amount > 0 AND (best_user IS NULL OR best_product_name IS NULL OR total_amount < avg_amount));
     ASSERT NOT EXISTS (SELECT 1 FROM get_statistic() s WHERE best_user IS NOT NULL AND NOT EXISTS (SELECT 1 FROM client WHERE login = s.best_user));
+    ASSERT NOT EXISTS (
+        WITH actual AS MATERIALIZED (SELECT * FROM get_statistic()), expected AS (
+            SELECT r.restaurant_name, sum(o.total_amount) AS total, avg(o.total_amount) AS average
+            FROM restaurant r JOIN "order" o USING (restaurant_id) WHERE o.status = 'доставлен' GROUP BY r.restaurant_name
+        ) SELECT 1 FROM actual a JOIN expected e USING (restaurant_name)
+          WHERE (a.total_amount, a.avg_amount) IS DISTINCT FROM (e.total, e.average)
+    );
+    ASSERT NOT EXISTS (
+        WITH purchases AS (
+            SELECT r.restaurant_name, c.login, count(*) AS cnt FROM restaurant r
+            JOIN "order" o USING (restaurant_id) JOIN client c USING (client_id)
+            WHERE o.status = 'доставлен' GROUP BY r.restaurant_name, c.login
+        ), maximum AS (SELECT restaurant_name, max(cnt) AS cnt FROM purchases GROUP BY restaurant_name)
+        SELECT 1 FROM get_statistic() s JOIN maximum m USING (restaurant_name)
+        LEFT JOIN purchases p ON p.restaurant_name = s.restaurant_name AND p.login = s.best_user AND p.cnt = m.cnt
+        WHERE p.login IS NULL
+    );
+    ASSERT NOT EXISTS (
+        WITH sales AS (
+            SELECT r.restaurant_name, p.product_name, sum(os.quantity) AS qty FROM restaurant r
+            JOIN "order" o USING (restaurant_id) JOIN order_structure os USING (order_id) JOIN product p USING (product_id)
+            WHERE o.status = 'доставлен' GROUP BY r.restaurant_name, p.product_name
+        ), maximum AS (SELECT restaurant_name, max(qty) AS qty FROM sales GROUP BY restaurant_name)
+        SELECT 1 FROM get_statistic() s JOIN maximum m USING (restaurant_name)
+        LEFT JOIN sales p ON p.restaurant_name = s.restaurant_name AND p.product_name = s.best_product_name AND p.qty = m.qty
+        WHERE p.product_name IS NULL
+    );
     RAISE NOTICE 'E.5: statistics for all restaurants OK';
 END;
 $$;
@@ -156,6 +264,9 @@ BEGIN
     ASSERT (SELECT array_agg(column_name::text ORDER BY ordinal_position) FROM information_schema.columns
         WHERE table_schema = 'galanov_food' AND table_name = 'how_much_money') = ARRAY['year_month','sum_no_commission',
             'sum_with_commission','commission','prev_commission','commission_diff','courier_pay','net_profit'];
+    ASSERT (SELECT array_agg(data_type::text ORDER BY ordinal_position) FROM information_schema.columns
+        WHERE table_schema = 'galanov_food' AND table_name = 'how_much_money')
+        = ARRAY['text','numeric','numeric','numeric','numeric','numeric','numeric','numeric'];
     RAISE NOTICE 'E.6-E.7, F: salary idempotency, dismissed couriers, report formulas OK';
 END;
 $$;
@@ -181,26 +292,40 @@ ROLLBACK TO SAVEPOINT gap_test;
 SAVEPOINT salary_test;
 DO $$
 DECLARE c_id uuid; applied numeric; amount_before numeric; count_today bigint;
+        thresholds int[] := ARRAY[150,151,250,251,500,501];
+        expected_rates numeric[] := ARRAY[0.1,0.2,0.2,0.3,0.3,0.5];
 BEGIN
     SELECT courier_id INTO c_id FROM courier WHERE status <> 'уволен' LIMIT 1;
     UPDATE courier_pay SET coefficient_used = 0.3 WHERE courier_id = c_id
         AND year = extract(year FROM current_date) AND month = extract(month FROM current_date);
     SELECT count(*) INTO count_today FROM "order" WHERE courier_id = c_id AND status = 'доставлен'
         AND date_trunc('month', order_timestamp) = date_trunc('month', current_date);
-    INSERT INTO "order"(courier_id, client_id, address_id, restaurant_id, order_timestamp, delivery_timestamp,
-        order_amount, commission, total_amount, status, description)
-    SELECT c_id, o.client_id, o.address_id, o.restaurant_id, localtimestamp, localtimestamp,
-        1000, 100, 1100, 'доставлен', 'Проверка коэффициента'
-    FROM (SELECT * FROM "order" LIMIT 1) o CROSS JOIN generate_series(1, 151 - count_today);
-    CALL courier_salary();
-    ASSERT (SELECT coefficient FROM courier WHERE courier_id = c_id) = 0.2;
-    SELECT coefficient_used, amount INTO applied, amount_before FROM courier_pay WHERE courier_id = c_id
-        AND year = extract(year FROM current_date) AND month = extract(month FROM current_date);
-    ASSERT applied = 0.3;
+    FOR i IN 1..cardinality(thresholds) LOOP
+        SET CONSTRAINTS ALL DEFERRED;
+        WITH source_order AS (SELECT * FROM "order" LIMIT 1), added_orders AS (
+            INSERT INTO "order"(courier_id, client_id, address_id, restaurant_id, order_timestamp, delivery_timestamp,
+                order_amount, commission, total_amount, status, description)
+            SELECT c_id, o.client_id, o.address_id, o.restaurant_id, localtimestamp, localtimestamp,
+                o.order_amount, o.commission, o.total_amount, 'доставлен', 'Проверка коэффициента'
+            FROM source_order o CROSS JOIN generate_series(1, thresholds[i] - count_today) RETURNING order_id
+        )
+        INSERT INTO order_structure (order_id, product_id, quantity)
+        SELECT a.order_id, s.product_id, s.quantity FROM added_orders a CROSS JOIN source_order o
+        JOIN order_structure s ON s.order_id = o.order_id;
+        count_today := thresholds[i];
+        SET CONSTRAINTS ALL IMMEDIATE;
+        CALL courier_salary();
+        ASSERT (SELECT coefficient FROM courier WHERE courier_id = c_id) = expected_rates[i];
+        SELECT coefficient_used, amount INTO applied, amount_before FROM courier_pay WHERE courier_id = c_id
+            AND year = extract(year FROM current_date) AND month = extract(month FROM current_date);
+        ASSERT applied = 0.3;
+        ASSERT amount_before = (SELECT round(sum(commission) * 0.3, 2) FROM "order" WHERE courier_id = c_id
+            AND status = 'доставлен' AND date_trunc('month', order_timestamp) = date_trunc('month', current_date));
+    END LOOP;
     CALL courier_salary();
     ASSERT (SELECT amount FROM courier_pay WHERE courier_id = c_id AND year = extract(year FROM current_date)
         AND month = extract(month FROM current_date)) = amount_before;
-    RAISE NOTICE 'E.6-E.7: 151 deliveries, applied rate 0.3, next rate 0.2, repeat OK';
+    RAISE NOTICE 'E.6-E.7: thresholds 150/151/250/251/500/501, initial rate and repeated payout OK';
 END;
 $$;
 ROLLBACK TO SAVEPOINT salary_test;
@@ -225,5 +350,9 @@ END;
 $$;
 CALL erase_test_data();
 CALL insert_test_data(10);
+CALL erase_test_data();
+DO $$ BEGIN ASSERT (SELECT count(*) FROM "order") = 0; RAISE NOTICE 'I: cleanup with pending deferred checks OK'; END $$;
+CALL insert_test_data(10);
+SET CONSTRAINTS ALL IMMEDIATE;
 DO $$ BEGIN ASSERT (SELECT count(*) FROM "order") = 50; RAISE NOTICE 'I.2-I.3: regeneration OK'; END $$;
 ROLLBACK;
